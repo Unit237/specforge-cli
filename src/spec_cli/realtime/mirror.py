@@ -39,6 +39,7 @@ The file is human-greppable and looks like:
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 from datetime import datetime, timezone
@@ -49,6 +50,63 @@ from .events import IncomingEvent
 log = logging.getLogger(__name__)
 
 PEERS_DIRNAME = "peers"
+
+# Each mirror file is capped at this many bytes. When an append would go past
+# it, the file is rotated to a single previous generation (``<name>.1``) and a
+# fresh file is started, so the mirror stays bounded on disk.
+MAX_MIRROR_BYTES = 4 * 1024 * 1024
+ROTATED_SUFFIX = ".1"
+# Every event id ever written to a mirror file, one per line, kept beside it.
+# Rotation drops old blocks, so this is what stops a replayed old event from
+# being written again after a restart. Ids are not assumed to arrive in order.
+IDS_SUFFIX = ".ids"
+
+
+def _read_mirrored_ids(path: Path) -> set[int]:
+    """Return the event ids recorded as ``[[turn]]`` blocks in one mirror file.
+
+    Text bodies are multiline literal strings and may contain lines that look
+    like ``id = N``; those are skipped by tracking the ``text = '''`` block.
+    """
+    ids: set[int] = set()
+    try:
+        f = path.open("r", encoding="utf-8")
+    except OSError:
+        return ids
+    in_text = False
+    with f:
+        for line in f:
+            line = line.rstrip("\n")
+            if in_text:
+                if line == "'''":
+                    in_text = False
+                continue
+            if line.startswith("text = '''"):
+                in_text = True
+            elif line.startswith("id = "):
+                try:
+                    ids.add(int(line[len("id = ") :]))
+                except ValueError:
+                    pass
+    return ids
+
+
+def _ids_path(target: Path) -> Path:
+    return target.with_name(target.name + IDS_SUFFIX)
+
+
+def _read_id_log(path: Path) -> set[int]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    ids: set[int] = set()
+    for line in text.splitlines():
+        try:
+            ids.add(int(line))
+        except ValueError:
+            continue
+    return ids
 
 
 def _branch_slug(branch: str | None) -> str:
@@ -102,16 +160,16 @@ def _format_paths(paths: list[str]) -> str:
 class PeerMirror:
     """Append-only writer for peer event mirrors.
 
-    One file per ``(peer-handle, branch-slug)`` tuple. We do *not*
-    deduplicate by event id at write time — duplicates are rare
-    (only on reconnect within the same daemon run) and the file is
-    advisory. If we ever need dedup, a sidecar ``.idx`` storing the
-    last id per file would do it without scanning the body.
+    One file per ``(peer-handle, branch-slug)`` tuple. Each event id is
+    written at most once per file: ids already in the file (and in its
+    rotated previous generation) are skipped, so reconnect replays do not
+    duplicate blocks. Files are capped at :data:`MAX_MIRROR_BYTES`.
     """
 
     def __init__(self, bundle_root: Path) -> None:
         self._root = bundle_root / "prompts" / "captured" / PEERS_DIRNAME
         self._lock = threading.Lock()
+        self._seen: dict[Path, set[int]] = {}
 
     def write_event(self, event: IncomingEvent) -> Path | None:
         try:
@@ -122,17 +180,55 @@ class PeerMirror:
             target = target_dir / f"{branch_slug}.prompts"
             block = self._render_block(event)
             with self._lock:
+                seen = self._seen_ids(target)
+                if event.id in seen:
+                    return target
+                self._rotate_if_full(target, len(block.encode("utf-8")))
                 # Initialize header on first write.
                 if not target.exists():
                     target.write_text(self._header(event), encoding="utf-8")
                 with target.open("a", encoding="utf-8") as f:
                     f.write(block)
+                seen.add(event.id)
+                self._record_id(target, event.id)
             return target
         except OSError as e:
             log.info("spec-live: mirror write failed: %s", e)
             return None
 
     # ── internals -----------------------------------------------------
+
+    def _seen_ids(self, target: Path) -> set[int]:
+        """Ids already mirrored to ``target``; loaded from disk on first use.
+
+        If the file was deleted since the last write, the cache is dropped so
+        the mirror is rebuilt from what arrives next.
+        """
+        if not target.exists():
+            self._seen.pop(target, None)
+            _ids_path(target).unlink(missing_ok=True)
+        seen = self._seen.get(target)
+        if seen is None:
+            rotated = target.with_name(target.name + ROTATED_SUFFIX)
+            seen = _read_mirrored_ids(target) | _read_mirrored_ids(rotated)
+            seen |= _read_id_log(_ids_path(target))
+            self._seen[target] = seen
+        return seen
+
+    @staticmethod
+    def _record_id(target: Path, event_id: int) -> None:
+        with _ids_path(target).open("a", encoding="utf-8") as f:
+            f.write(f"{event_id}\n")
+
+    @staticmethod
+    def _rotate_if_full(target: Path, incoming: int) -> None:
+        try:
+            size = target.stat().st_size
+        except FileNotFoundError:
+            return
+        if size == 0 or size + incoming <= MAX_MIRROR_BYTES:
+            return
+        os.replace(target, target.with_name(target.name + ROTATED_SUFFIX))
 
     @staticmethod
     def _header(event: IncomingEvent) -> str:

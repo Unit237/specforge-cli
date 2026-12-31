@@ -770,3 +770,66 @@ def test_prompts_capture_source_codex_reads_desktop_rollouts(
     assert len(pf.sessions) == 1
     assert pf.sessions[0].id == sid
     assert pf.sessions[0].source == "codex"
+
+
+def test_list_recent_codex_sessions_counts_unchanged_rollout_once(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from spec_cli.sources import codex as codex_mod
+
+    home = tmp_path / "codex"
+    home.mkdir()
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    sid = "019e3333-3333-7333-9333-333333333333"
+    rollout = home / "sessions" / "2026" / "05" / "08" / "cached.jsonl"
+    _write_rollout(rollout, sid=sid, cwd=bundle)
+    _write_codex_state(home, sid=sid, title="Cached", cwd=bundle, rollout=rollout)
+    monkeypatch.setenv("CODEX_CLI_HOME", str(home))
+
+    calls: list[Path] = []
+    real = codex_mod._count_codex_rollout_turns
+
+    def counting(path: Path) -> int:
+        calls.append(path)
+        return real(path)
+
+    monkeypatch.setattr(codex_mod, "_count_codex_rollout_turns", counting)
+    # The rollout was just written; treat it as settled so the count is cached.
+    monkeypatch.setattr(codex_mod, "_TURN_COUNT_SETTLE_NS", 0)
+
+    first = list_recent_codex_sessions(bundle)
+    second = list_recent_codex_sessions(bundle)
+    assert first[0].turn_count == second[0].turn_count == 2
+    assert len(calls) == 1
+
+    # A changed rollout is counted again.
+    with rollout.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "more"}}) + "\n")
+    third = list_recent_codex_sessions(bundle)
+    assert third[0].turn_count == 3
+    assert len(calls) == 2
+
+
+def test_turn_count_cache_sees_same_size_rewrite_with_same_mtime(tmp_path: Path) -> None:
+    import os
+
+    from spec_cli.sources import codex as codex_mod
+
+    def row(text: str) -> str:
+        return json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": text}})
+
+    rollout = tmp_path / "rewrite.jsonl"
+    before = row("x" * 60) + " " * 200 + "\n"
+    after = row("x" * 30) + "\n" + row("x" * 30) + "\n"
+    after = after + " " * (len(before) - len(after))
+    assert len(before) == len(after)
+
+    rollout.write_text(before, encoding="utf-8")
+    st = rollout.stat()
+    assert codex_mod._count_codex_rollout_turns_cached(rollout) == 1
+
+    # Rewrite with the same size and the same modification time.
+    rollout.write_text(after, encoding="utf-8")
+    os.utime(rollout, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert codex_mod._count_codex_rollout_turns_cached(rollout) == 2

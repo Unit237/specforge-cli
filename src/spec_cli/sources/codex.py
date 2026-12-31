@@ -40,6 +40,8 @@ import json
 import os
 import re
 import sqlite3
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -705,7 +707,7 @@ def list_recent_codex_sessions(
         ):
             continue
         updated = _parse_timestamp(updated_ms)
-        turn_count = _count_codex_rollout_turns(path)
+        turn_count = _count_codex_rollout_turns_cached(path)
         out.append(
             CodexRecentSession(
                 id=str(sid),
@@ -720,6 +722,38 @@ def list_recent_codex_sessions(
         if len(out) >= limit:
             break
     return out
+
+
+# Turn counts keyed by the rollout's identity (path, inode, change time,
+# mtime, size), so a list call re-reads only rollouts that changed since they
+# were last counted. A count is stored only when the rollout had been still
+# for a while before it was read: file timestamps are kept in coarse ticks, so
+# a rewrite soon after a read can leave every field unchanged. Bounded: the
+# cache is cleared when it fills up.
+_TURN_COUNT_CACHE_MAX = 4096
+_TURN_COUNT_SETTLE_NS = 2_000_000_000
+_turn_count_cache: dict[tuple[str, int, int, int, int], int] = {}
+_turn_count_cache_lock = threading.Lock()
+
+
+def _count_codex_rollout_turns_cached(path: Path) -> int:
+    try:
+        st = path.stat()
+    except OSError:
+        return _count_codex_rollout_turns(path)
+    key = (str(path), st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+    with _turn_count_cache_lock:
+        cached = _turn_count_cache.get(key)
+    if cached is not None:
+        return cached
+    n = _count_codex_rollout_turns(path)
+    if time.time_ns() - max(st.st_ctime_ns, st.st_mtime_ns) < _TURN_COUNT_SETTLE_NS:
+        return n
+    with _turn_count_cache_lock:
+        if len(_turn_count_cache) >= _TURN_COUNT_CACHE_MAX:
+            _turn_count_cache.clear()
+        _turn_count_cache[key] = n
+    return n
 
 
 def _count_codex_rollout_turns(path: Path) -> int:
